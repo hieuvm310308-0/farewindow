@@ -11,6 +11,10 @@ DATA = Path("docs/data.json")
 DAYS = 45
 
 
+class LookupBlocked(Exception):
+    """Stop all further requests in this run if the provider challenges a request."""
+
+
 def link(route, day):
     a, b = route.split("-")
     return "https://www.google.com/travel/flights?" + urlencode({
@@ -41,7 +45,10 @@ def search(page, route, anchor):
     try:
         field.wait_for(timeout=25000)
     except Exception:
-        print("Missing date picker:", page.title(), page.locator("body").inner_text()[:140])
+        body = page.locator("body").inner_text().lower()
+        if "unusual traffic" in body or "captcha" in body or "/sorry/" in page.url:
+            raise LookupBlocked("Google requested verification") from None
+        print("Missing date picker")
         raise
     labels = page.get_by_role("combobox").evaluate_all(
         "els => els.map(e=>e.getAttribute('aria-label') || e.innerText)")
@@ -67,6 +74,8 @@ def read_route(browser, route, today):
         try:
             try:
                 search(page, route, today+timedelta(days=offset)).click()
+            except LookupBlocked:
+                raise
             except Exception:
                 if offset == 1 or "sorry" in page.url or "captcha" in page.title().lower():
                     raise
@@ -108,8 +117,7 @@ def backfill(browser, route, today, departure):
         try:
             toggle.first.click(timeout=14000)
         except Exception:
-            print("No history control", page.get_by_role('button').evaluate_all(
-                "els => els.map(e=>e.getAttribute('aria-label') || '').filter(t=>/price/i.test(t)).slice(0,6)"))
+            print("No optional history chart")
             return {}
         chart = page.get_by_role("application").first
         chart.scroll_into_view_if_needed(timeout=7000)
@@ -123,7 +131,7 @@ def backfill(browser, route, today, departure):
             point = parse_hover(text, today)
             if point:
                 points[point[0]] = point[1]
-        print("Historical prices:", len(points), list(points.items())[:2], text[-110:])
+        print("Historical prices:", len(points))
         return points
     finally:
         page.close()
@@ -153,16 +161,14 @@ def collect():
         browser = pw.chromium.launch(channel="chrome", headless=True)
         for route in ROUTES:
             result[route] = read_route(browser, route, today)
-        for route in ROUTES:
-            earlier[route] = {}
-            for offset in [1, 24]:
-                departure = (today+timedelta(days=offset)).isoformat()
-                if len(old.get("history", {}).get(route, {}).get(departure, {})) >= 35:
-                    continue
-                try:
-                    earlier[route][departure] = backfill(browser, route, today, departure)
-                except Exception as exc:
-                    print("Optional history unavailable:", str(exc)[:160])
+        # One optional chart per run. Alternate routes and stop on challenge.
+        route = ROUTES[int(now.hour >= 12)]
+        departure = (today+timedelta(days=1)).isoformat()
+        if len(old.get("history", {}).get(route, {}).get(departure, {})) < 45:
+            try:
+                earlier[route] = {departure: backfill(browser, route, today, departure)}
+            except Exception as exc:
+                print("Optional history unavailable:", type(exc).__name__)
         browser.close()
     if datetime.now(ZONE).date() != today:
         raise RuntimeError("Day changed while sampling")
@@ -171,5 +177,21 @@ def collect():
     DATA.write_text(json.dumps(data, indent=2)+"\n")
 
 
+def scheduled():
+    from playwright.sync_api import Error as BrowserError
+    try:
+        collect()
+    except (LookupBlocked, BrowserError, ValueError) as error:
+        if not DATA.exists():
+            raise
+        saved = json.loads(DATA.read_text())
+        age = datetime.now(ZONE) - datetime.fromisoformat(saved["asOf"])
+        if age > timedelta(hours=26):
+            raise RuntimeError("No fresh calendar for over 26 hours. Inspect provider availability.") from None
+        print(f"::warning::Calendar unavailable ({type(error).__name__}). Keeping verified snapshot.")
+        saved["delayed"] = True
+        DATA.write_text(json.dumps(saved, indent=2)+"\n")
+
+
 if __name__ == "__main__":
-    collect()
+    scheduled()

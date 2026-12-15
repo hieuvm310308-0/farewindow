@@ -1,23 +1,60 @@
-name: Observe Google Flights
+name: Refresh and publish
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
   schedule:
     - cron: "19 0,12 * * *"
 permissions:
   contents: read
-concurrency: fare-collection
+concurrency:
+  group: market
+  cancel-in-progress: false
 jobs:
-  observe:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: main
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - run: pip install -r requirements.txt
-      - run: python collect.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/setup-node@v6
         with:
-          name: market
-          path: docs/data.json
+          node-version: 24
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -s tests && node --test tests/*.mjs
+      - if: github.event_name != 'push'
+        run: python collect.py
+      - run: python tests/browser.py
+      - if: github.event_name != 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/data.json
+          git diff --cached --quiet && exit 0
+          git commit -m "Refresh Google Flights observations"
+          git -c credential.helper='!gh auth git-credential' push origin HEAD:main
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: docs
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish site
+        id: deployment
+        uses: actions/deploy-pages@v4
