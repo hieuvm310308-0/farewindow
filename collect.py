@@ -58,10 +58,14 @@ def read_route(browser, route, today):
                 and any("one way" in v.lower() for v in labels)):
             raise ValueError("Unexpected search settings")
         field.click()
-        page.wait_for_timeout(6500)
+        page.wait_for_timeout(11000)
         cells = page.get_by_role("gridcell")
         def read():
-            values = cells.evaluate_all("els => els.map(e => e.getAttribute('aria-label') || '')")
+            values = cells.evaluate_all("""els => els.map(e =>
+                [e, ...e.querySelectorAll('[aria-label]')].map(n=>n.getAttribute('aria-label') || '').join(' ').trim())""")
+            print("Cells:", values[10:13], cells.nth(12).inner_text(), flush=True)
+            print("Picker:", page.get_by_role('dialog').first.inner_text()[:330], flush=True)
+            print("Cell labels:", cells.nth(15).aria_snapshot()[:260], flush=True)
             print("Calendar:", len(values), [x for x in values if len(x)>30][:2], flush=True)
             return parse_calendar(values, today)
         prices = read()
@@ -71,6 +75,10 @@ def read_route(browser, route, today):
                 previous.first.click()
                 page.wait_for_timeout(6000)
                 prices.update(read())
+        if len(prices) < 20:
+            print("After waiting for calendar", flush=True)
+            page.wait_for_timeout(13000)
+            prices.update(read())
         if len(prices) < 20:
             raise ValueError(f"Only {len(prices)} valid quotes")
         return dict(sorted(prices.items()))
