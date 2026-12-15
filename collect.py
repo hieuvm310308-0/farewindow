@@ -38,7 +38,11 @@ def search(page, route, anchor):
     if reject.is_visible():
         reject.click()
     field = page.get_by_role("textbox", name="Departure", exact=True).first
-    field.wait_for(timeout=20000)
+    try:
+        field.wait_for(timeout=25000)
+    except Exception:
+        print("Missing date picker:", page.title(), page.locator("body").inner_text()[:140])
+        raise
     labels = page.get_by_role("combobox").evaluate_all(
         "els => els.map(e=>e.getAttribute('aria-label') || e.innerText)")
     a, b = route.split("-")
@@ -61,7 +65,13 @@ def read_route(browser, route, today):
         # when our travel window straddles three calendar months.
         page = new_page(browser)
         try:
-            search(page, route, today+timedelta(days=offset)).click()
+            try:
+                search(page, route, today+timedelta(days=offset)).click()
+            except Exception:
+                if offset == 1 or "sorry" in page.url or "captcha" in page.title().lower():
+                    raise
+                page.wait_for_timeout(5000)
+                continue
             cells = page.get_by_role("gridcell")
             for _ in range(10):
                 page.wait_for_timeout(2000)
