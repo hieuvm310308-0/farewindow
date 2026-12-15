@@ -33,3 +33,11 @@ test('booking search and day boundaries',()=>{
   assert.equal(today(Date.parse('2026-12-31T16:00:00Z')),'2027-01-01');
   assert.equal(new URL(flightLink(route,date)).searchParams.get('q'),'One way flights from HAN to SIN on 2026-12-25');
 });
+test('only a fresh route can alert during a partial outage',()=>{
+  const d=market(), old=new Date(clock-48*3600000).toISOString();
+  d.updated={[route]:d.asOf,'SIN-HAN':old};
+  d.asOf=old;
+  assert.equal(alertFor(d,watch,clock),'Near estimated low');
+  d.updated[route]=old;
+  assert.equal(alertFor(d,watch,clock),null);
+});

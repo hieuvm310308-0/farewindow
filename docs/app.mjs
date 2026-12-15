@@ -1,4 +1,4 @@
-import {today, days, entries, stale, forecast, windowsFor, alertFor, flightLink} from './model.mjs';
+import {today, days, entries, stale, observed, forecast, windowsFor, alertFor, flightLink} from './model.mjs';
 
 const $ = s => document.querySelector(s);
 const view = $('#view'), editor = $('#editor');
@@ -34,7 +34,9 @@ function status() {
   $('#count').textContent=watches().length;
   $('#notify span').textContent=allowed()?'Alerts on':'Enable alerts';
   $('#notify').classList.toggle('on',allowed());
-  $('#status').innerHTML = !data ? '' : `<div class="sync ${stale(data)||failed||data.delayed?'old':''}"><i></i>${stale(data)?'Outdated prices · Alerts paused':failed||data.delayed?'Refresh delayed · Last known data':'Google Flights calendar'} · ${stamp(data.asOf)}</div>
+  const delayed=failed||data?.delayed||data?.delayedRoutes?.includes(route);
+  const old=data&&stale(data,Date.now(),route);
+  $('#status').innerHTML = !data ? '' : `<div class="sync ${old||delayed?'old':''}"><i></i>${old?'Outdated prices · Alerts paused':delayed?'Refresh delayed · Last known data':'Google Flights calendar'} · ${stamp(observed(data,route))}</div>
     <button class="link" data-action="refresh">Refresh</button>`;
 }
 
@@ -73,7 +75,7 @@ function chart(dates, best) {
   </section>`;
 }
 function advice() {
-  const f=forecast(data,route,selected), saved=current(), old=stale(data);
+  const f=forecast(data,route,selected), saved=current(), old=stale(data,Date.now(),route);
   const label=old?'Stale quote':f.near?'Near estimated low':f.price>f.median?'Above median':'Keep watching';
   return `<aside class="card decision">
     <div class="title"><h2>${full(selected)}</h2><small>${days(today(),selected)}d away</small></div>
@@ -136,7 +138,7 @@ function watchlist() {
       return `<section class="card watch"><div><h2>${routeName(w.route)}</h2><p>${full(w.date)}</p></div>
         <div><b>${price?money(price):active?'Quote unavailable':'Departed'}</b>
         <p>${w.target?'Target ≤ '+money(w.target):'Near-low alerts'}</p></div>
-        <span class="badge ${signal?'good':''}">${signal||(active?stale(data)?'Paused':'Monitoring':'Closed')}</span>
+        <span class="badge ${signal?'good':''}">${signal||(active?stale(data,Date.now(),w.route)?'Paused':'Monitoring':'Closed')}</span>
         <div>${price?`<button class="link" data-show="${key(w)}">View fare</button> · `:''}
         <button class="link" data-remove="${key(w)}">Remove</button></div></section>`;
     }).join('')||'<section class="card blank"><h2>No watched flights yet</h2><p>Choose a date in Explore and select “Watch this fare”.</p><a href="#explore" class="primary">Explore prices →</a></section>'}
@@ -207,11 +209,12 @@ function remove(id) {
 }
 const worker='serviceWorker' in navigator ? navigator.serviceWorker.register('./worker.js').catch(()=>null) : Promise.resolve(null);
 async function checkAlerts() {
-  if (!data || !allowed() || stale(data)) return;
+  if (!data || !allowed()) return;
   const notify=async()=>{
     const sent=read('sent',{}), next={};
     for(const w of watches()){
       const signal=alertFor(data,w), id=key(w);
+      if(stale(data,Date.now(),w.route) && sent[id]) {next[id]=sent[id];continue}
       if(!signal) continue;
       if(sent[id]!==signal) {
         const body=routeName(w.route)+' · '+full(w.date)+' · '+money(data.routes[w.route][w.date]);
@@ -243,7 +246,7 @@ async function refresh(manual=false) {
     const next=await res.json();
     if(!next.asOf||!routes.every(r=>next.routes?.[r] && next.history?.[r]))throw Error();
     data=next;failed=false;
-    if(manual)toast('Latest published snapshot · '+stamp(data.asOf));
+    if(manual)toast('Latest published snapshot · '+stamp(observed(data,route)));
   }catch{
     failed=true;
     if(!data){view.innerHTML='<p>Unable to load prices. <button class="link" data-action="refresh">Retry</button></p>';return}

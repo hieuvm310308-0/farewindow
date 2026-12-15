@@ -4,6 +4,15 @@ from collect import parse_calendar, parse_hover, update, ZONE
 
 
 class CalendarTest(unittest.TestCase):
+    def test_partial_updates_do_not_relabel_old_prices(self):
+        now = datetime(2026,12,15,tzinfo=ZONE)
+        old = {"routes":{"SIN-HAN":{"2027-01-01":3250000}}, "asOf":"2026-12-14T01:00:00+08:00"}
+        new = update(old, now, {"HAN-SIN":{"2027-01-01":2200000}}, {})
+        self.assertEqual(new["updated"]["SIN-HAN"],old["asOf"])
+        self.assertEqual(new["updated"]["HAN-SIN"],now.isoformat(timespec="seconds"))
+        self.assertEqual(new["delayedRoutes"],["SIN-HAN"])
+        self.assertEqual(new["routes"]["SIN-HAN"],old["routes"]["SIN-HAN"])
+
     def test_ignore_other_currencies_out_of_range_and_gaps(self):
         labels = ["Friday, January 8, 2027 , 2346077 Vietnamese dong",
                   "Friday, January 1, 2027 , 99 US dollars",

@@ -61,8 +61,7 @@ def search(page, route, anchor):
 
 
 def new_page(browser):
-    return browser.new_page(locale="en-US", timezone_id="Asia/Singapore",
-                            viewport={"width":1440, "height":1000})
+    return browser.new_page()
 
 
 def read_route(browser, route, today):
@@ -148,50 +147,49 @@ def update(old, now, routes, earlier):
         for departure, fare in fares.items():
             series.setdefault(departure, {})[day] = fare
         history[route] = {d:dict(sorted(s.items())) for d,s in sorted(series.items())}
-    return {"asOf":now.isoformat(timespec="seconds"), "routes":routes, "history":history}
+    merged = {**old.get("routes", {}), **routes}
+    stamps = {r: (now.isoformat(timespec="seconds") if r in routes
+                  else old.get("updated", {}).get(r, old.get("asOf"))) for r in merged}
+    return {"asOf":min(stamps.values()), "updated":stamps, "routes":merged,
+            "history":history, "delayedRoutes":sorted(set(merged)-set(routes))}
 
 
 def collect():
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import sync_playwright, Error as BrowserError
     now = datetime.now(ZONE)
     today = now.date()
     old = json.loads(DATA.read_text()) if DATA.exists() else {}
     result, earlier = {}, {}
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel="chrome", headless=True)
-        for route in ROUTES:
-            result[route] = read_route(browser, route, today)
+        context = browser.new_context(locale="en-US", timezone_id="Asia/Singapore",
+                                      viewport={"width":1440, "height":1000})
+        order = ROUTES if now.hour < 12 else ROUTES[::-1]
+        for route in order:
+            try:
+                result[route] = read_route(context, route, today)
+            except (LookupBlocked, BrowserError, ValueError) as exc:
+                if not all(r in old.get("routes", {}) for r in ROUTES):
+                    raise
+                print(f"::warning::{route} unavailable ({type(exc).__name__}). Preserving prior prices.")
+                break
         # One optional chart per run. Alternate routes and stop on challenge.
         route = ROUTES[int(now.hour >= 12)]
         departure = (today+timedelta(days=1)).isoformat()
-        if len(old.get("history", {}).get(route, {}).get(departure, {})) < 45:
+        if len(result) == len(ROUTES) and len(old.get("history", {}).get(route, {}).get(departure, {})) < 45:
             try:
-                earlier[route] = {departure: backfill(browser, route, today, departure)}
+                earlier[route] = {departure: backfill(context, route, today, departure)}
             except Exception as exc:
                 print("Optional history unavailable:", type(exc).__name__)
         browser.close()
     if datetime.now(ZONE).date() != today:
         raise RuntimeError("Day changed while sampling")
     data = update(old, now, result, earlier)
+    if now - datetime.fromisoformat(data["asOf"]) > timedelta(hours=26):
+        print("::warning::A route has no fresh calendar for over 26 hours. Its alerts are paused.")
     DATA.parent.mkdir(exist_ok=True)
     DATA.write_text(json.dumps(data, indent=2)+"\n")
 
 
-def scheduled():
-    from playwright.sync_api import Error as BrowserError
-    try:
-        collect()
-    except (LookupBlocked, BrowserError, ValueError) as error:
-        if not DATA.exists():
-            raise
-        saved = json.loads(DATA.read_text())
-        age = datetime.now(ZONE) - datetime.fromisoformat(saved["asOf"])
-        if age > timedelta(hours=26):
-            raise RuntimeError("No fresh calendar for over 26 hours. Inspect provider availability.") from None
-        print(f"::warning::Calendar unavailable ({type(error).__name__}). Keeping verified snapshot.")
-        saved["delayed"] = True
-        DATA.write_text(json.dumps(saved, indent=2)+"\n")
-
-
 if __name__ == "__main__":
-    scheduled()
+    collect()

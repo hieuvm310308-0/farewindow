@@ -10,8 +10,9 @@ export function quantile(values, p) {
 }
 export const entries = (data, route, date) =>
   Object.entries(data.history[route]?.[date] || {}).sort(([a],[b]) => a.localeCompare(b));
-export const stale = (data, clock = Date.now()) =>
-  !Number.isFinite(Date.parse(data.asOf)) || clock - Date.parse(data.asOf) > 26 * 3600000;
+export const observed = (data, route) => data.updated?.[route] || data.asOf;
+export const stale = (data, clock = Date.now(), route) =>
+  !Number.isFinite(Date.parse(observed(data,route))) || clock - Date.parse(observed(data,route)) > 26 * 3600000;
 
 export function completed(data, route, asOf) {
   return Object.entries(data.history[route]).filter(([d]) => d <= asOf).map(([date, prices]) => {
@@ -25,7 +26,7 @@ export function completed(data, route, asOf) {
 // Compare a departure only with departures already closed at the time of the forecast.
 // Estimate how much cheaper waiting got at the same lead time, including buying now.
 export function forecast(data, route, date) {
-  const price = data.routes[route][date], asOf = data.asOf.slice(0,10);
+  const price = data.routes[route][date], asOf = observed(data,route).slice(0,10);
   if (!price || date <= asOf) return null;
   const lead = days(asOf, date);
   const records = entries(data, route, date);
@@ -49,14 +50,14 @@ export function forecast(data, route, date) {
 // Require coverage of the whole window before counting a best day.
 // Tied lows count once per departure and favor the earliest chance to buy.
 export function windowsFor(data, route) {
-  const sample = completed(data, route, data.asOf.slice(0,10)).filter(({points}) =>
+  const sample = completed(data, route, observed(data,route).slice(0,10)).filter(({points}) =>
     points.length >= 36 && points[0].lead >= 43);
   const leads = sample.map(({points}) => points.reduce((a,b) => b.fare < a.fare ? b : a).lead);
   return {leads, median:quantile(leads,.5)};
 }
 
 export function alertFor(data, watch, clock = Date.now()) {
-  if (watch.date <= today(clock) || stale(data,clock)) return null;
+  if (watch.date <= today(clock) || stale(data,clock,watch.route)) return null;
   const f = forecast(data, watch.route, watch.date);
   if (!f) return null;
   if (watch.target && f.price <= watch.target) return 'Target reached';
