@@ -1,10 +1,9 @@
-"""Read the public, unsigned Google Flights departure calendar twice a day."""
-from datetime import date, datetime, timedelta, timezone
-import re
+"""Snapshot two public Google Flights calendars. No sign-in, cookies or API key required."""
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 from urllib.parse import urlencode
-from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
 
 ZONE = timezone(timedelta(hours=8))
 ROUTES = ["HAN-SIN", "SIN-HAN"]
@@ -33,69 +32,133 @@ def parse_calendar(labels, today):
     return dict(sorted(found.items()))
 
 
-def read_route(browser, route, today):
-    page = browser.new_page(locale="en-US", timezone_id="Asia/Singapore",
+def search(page, route, anchor):
+    page.goto(link(route, anchor), wait_until="domcontentloaded", timeout=60000)
+    reject = page.get_by_role("button", name="Reject all", exact=True)
+    if reject.is_visible():
+        reject.click()
+    field = page.get_by_role("textbox", name="Departure", exact=True).first
+    field.wait_for(timeout=20000)
+    labels = page.get_by_role("combobox").evaluate_all(
+        "els => els.map(e=>e.getAttribute('aria-label') || e.innerText)")
+    a, b = route.split("-")
+    if not (len(labels) >= 4 and a in labels[2] and b in labels[3]
+            and "one way" in labels[0].lower() and "economy" in labels[1].lower()):
+        raise ValueError("Unexpected search settings")
+    print(route, anchor, labels[:4], field.input_value(), flush=True)
+    return field
+
+
+def new_page(browser):
+    return browser.new_page(locale="en-US", timezone_id="Asia/Singapore",
                             viewport={"width":1440, "height":1000})
-    try:
-        # Place the initially selected date outside the sample.
-        anchor = today + timedelta(days=DAYS+1)
-        page.goto(link(route, anchor), wait_until="domcontentloaded", timeout=60000)
-        print(route, anchor, page.title(), flush=True)
-        reject = page.get_by_role("button", name="Reject all", exact=True)
-        if reject.is_visible():
-            reject.click()
-        field = page.get_by_role("textbox", name="Departure", exact=True).first
+
+
+def read_route(browser, route, today):
+    prices = {}
+    for offset in (DAYS+1, 1):
+        # The selected day may lack a quote. A second view can fill any gaps
+        # when our travel window straddles three calendar months.
+        page = new_page(browser)
         try:
-            field.wait_for(timeout=20000)
-        except BrowserTimeout:
-            print("Could not open departure picker:", page.title())
-            raise
-        labels = page.get_by_role("combobox").evaluate_all(
-            "els => els.map(e=>e.getAttribute('aria-label') || e.innerText)")
-        print("Search:", labels[:6], field.input_value())
-        a, b = route.split("-")
-        if not (any(a in v for v in labels) and any(b in v for v in labels)
-                and any("one way" in v.lower() for v in labels)):
-            raise ValueError("Unexpected search settings")
-        field.click()
-        page.wait_for_timeout(11000)
-        cells = page.get_by_role("gridcell")
-        def read():
-            values = cells.evaluate_all("""els => els.map(e =>
-                [e, ...e.querySelectorAll('[aria-label]')].map(n=>n.getAttribute('aria-label') || '').join(' ').trim())""")
-            print("Cells:", values[10:13], cells.nth(12).inner_text(), flush=True)
-            print("Picker:", page.get_by_role('dialog').first.inner_text()[:330], flush=True)
-            print("Cell labels:", cells.nth(15).aria_snapshot()[:260], flush=True)
-            print("Calendar:", len(values), [x for x in values if len(x)>30][:2], flush=True)
-            return parse_calendar(values, today)
-        prices = read()
-        if len(prices) < DAYS:
-            previous = page.get_by_role("button", name=re.compile("^Previous month", re.I))
-            if previous.count() and previous.first.is_enabled():
-                previous.first.click()
-                page.wait_for_timeout(6000)
-                prices.update(read())
-        if len(prices) < 20:
-            print("After waiting for calendar", flush=True)
-            page.wait_for_timeout(13000)
-            prices.update(read())
-        if len(prices) < 20:
-            raise ValueError(f"Only {len(prices)} valid quotes")
-        return dict(sorted(prices.items()))
+            search(page, route, today+timedelta(days=offset)).click()
+            cells = page.get_by_role("gridcell")
+            for _ in range(10):
+                page.wait_for_timeout(2000)
+                values = cells.evaluate_all("""els => els.map(e =>
+                    [e, ...e.querySelectorAll('[aria-label]')].map(n=>n.getAttribute('aria-label') || '').join(' ').trim())""")
+                prices.update(parse_calendar(values, today))
+                if len(prices) == DAYS:
+                    break
+            print(f"{route}: {len(prices)} quotes", flush=True)
+        finally:
+            page.close()
+        if len(prices) == DAYS:
+            break
+    if len(prices) < DAYS-3:
+        raise ValueError(f"Incomplete {route} calendar. Preserve previous snapshot.")
+    return dict(sorted(prices.items()))
+
+
+def parse_hover(text, today):
+    match = re.search(r"(\d+) days? ago\s*[-–:]\s*(?:VND\s*|₫\s*)?([\d,]+)\s*(?:₫|VND)?", text, re.I)
+    if match:
+        age, amount = int(match[1]), int(match[2].replace(",", ""))
+        if 0 < age <= 120 and 100_000 <= amount <= 100_000_000:
+            return (today-timedelta(days=age)).isoformat(), amount
+
+
+def backfill(browser, route, today, departure):
+    """Occasionally Google exposes earlier observations in a price history chart."""
+    page = new_page(browser)
+    points = {}
+    try:
+        search(page, route, departure)
+        toggle = page.get_by_role("button", name=re.compile(r"(view|show).*price history", re.I))
+        try:
+            toggle.first.click(timeout=14000)
+        except Exception:
+            print("No history control", page.get_by_role('button').evaluate_all(
+                "els => els.map(e=>e.getAttribute('aria-label') || '').filter(t=>/price/i.test(t)).slice(0,6)"))
+            return {}
+        chart = page.get_by_role("application").first
+        chart.scroll_into_view_if_needed(timeout=7000)
+        page.wait_for_timeout(600)
+        box = chart.bounding_box()
+        for x in range(2, int(box["width"]), 8):
+            page.mouse.move(box["x"]+x, box["y"]+box["height"]*.5)
+            text = chart.inner_text(timeout=2000)
+            if "₫" not in text and "VND" not in text:
+                continue
+            point = parse_hover(text, today)
+            if point:
+                points[point[0]] = point[1]
+        print("Historical prices:", len(points), list(points.items())[:2], text[-110:])
+        return points
     finally:
         page.close()
 
 
+def update(old, now, routes, earlier):
+    day = now.date().isoformat()
+    history = old.get("history", {})
+    for route, fares in routes.items():
+        series = history.setdefault(route, {})
+        for departure, points in earlier.get(route, {}).items():
+            for when, fare in points.items():
+                series.setdefault(departure, {}).setdefault(when, fare)
+        for departure, fare in fares.items():
+            series.setdefault(departure, {})[day] = fare
+        history[route] = {d:dict(sorted(s.items())) for d,s in sorted(series.items())}
+    return {"asOf":now.isoformat(timespec="seconds"), "routes":routes, "history":history}
+
+
 def collect():
+    from playwright.sync_api import sync_playwright
     now = datetime.now(ZONE)
-    result = {}
+    today = now.date()
+    old = json.loads(DATA.read_text()) if DATA.exists() else {}
+    result, earlier = {}, {}
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel="chrome", headless=True)
         for route in ROUTES:
-            result[route] = read_route(browser, route, now.date())
+            result[route] = read_route(browser, route, today)
+        for route in ROUTES:
+            earlier[route] = {}
+            for offset in [1, 24]:
+                departure = (today+timedelta(days=offset)).isoformat()
+                if len(old.get("history", {}).get(route, {}).get(departure, {})) >= 35:
+                    continue
+                try:
+                    earlier[route][departure] = backfill(browser, route, today, departure)
+                except Exception as exc:
+                    print("Optional history unavailable:", str(exc)[:160])
         browser.close()
+    if datetime.now(ZONE).date() != today:
+        raise RuntimeError("Day changed while sampling")
+    data = update(old, now, result, earlier)
     DATA.parent.mkdir(exist_ok=True)
-    DATA.write_text(json.dumps({"asOf":now.isoformat(timespec="seconds"), "routes":result}, indent=2)+"\n")
+    DATA.write_text(json.dumps(data, indent=2)+"\n")
 
 
 if __name__ == "__main__":
