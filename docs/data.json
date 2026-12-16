@@ -658,5 +658,8 @@
       }
     }
   },
-  "delayedRoutes": []
+  "delayedRoutes": [
+    "HAN-SIN",
+    "SIN-HAN"
+  ]
 }
