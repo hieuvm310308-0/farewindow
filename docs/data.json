@@ -743,6 +743,7 @@
     }
   },
   "delayedRoutes": [
-    "HAN-SIN"
+    "HAN-SIN",
+    "SIN-HAN"
   ]
 }
